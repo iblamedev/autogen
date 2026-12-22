@@ -2,7 +2,7 @@ import asyncio
 import json
 import logging
 import os
-from typing import List, Sequence
+from typing import Any, List, Sequence
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
@@ -1254,3 +1254,139 @@ async def test_anthropic_thinking_mode_with_tools() -> None:
     # Should have thinking content even with tool calls
     assert result.thought is not None
     assert len(result.thought) > 10
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "config_tool_choice,call_tool_choice,expected",
+    [
+        (None, None, {"type": "auto"}),
+        ("none", None, {"type": "none"}),
+        ("any", None, {"type": "any"}),
+        ({"type": "tool", "name": "process_text"}, None, {"type": "tool", "name": "process_text"}),
+        ({"type": "auto", "disable_parallel_tool_use": True}, None, {"type": "auto", "disable_parallel_tool_use": True}),
+        ("none", "auto", {"type": "auto"}),
+        ("none", "required", {"type": "any"}),
+    ],
+)
+async def test_configured_tool_choice_precedence_create(
+    config_tool_choice: Any,
+    call_tool_choice: Any,
+    expected: dict[str, Any],
+) -> None:
+    """Test constructor-configured tool_choice and per-call override in create()."""
+    mock_client = AsyncMock()
+    mock_message = MagicMock()
+    mock_message.content = [MagicMock(type="text", text="ok")]
+    mock_message.usage.input_tokens = 5
+    mock_message.usage.output_tokens = 2
+    mock_message.stop_reason = "end_turn"
+    mock_client.messages.create.return_value = mock_message
+
+    kwargs: dict[str, Any] = {
+        "model": "claude-3-haiku-20240307",
+        "api_key": "test-key",
+    }
+    if config_tool_choice is not None:
+        kwargs["tool_choice"] = config_tool_choice
+
+    client = AnthropicChatCompletionClient(**kwargs)
+    pass_tool = FunctionTool(_pass_function, description="Process input text", name="process_text")
+    messages: List[LLMMessage] = [UserMessage(content="Hello", source="user")]
+
+    with patch.object(client, "_client", mock_client):
+        await client.create(messages=messages, tools=[pass_tool], tool_choice=call_tool_choice)
+
+    mock_client.messages.create.assert_called_once()
+    assert mock_client.messages.create.call_args.kwargs["tool_choice"] == expected
+
+
+@pytest.mark.asyncio
+async def test_configured_tool_choice_specific_tool_override_create() -> None:
+    """Test explicit per-call Tool overrides constructor-configured tool_choice."""
+    mock_client = AsyncMock()
+    mock_message = MagicMock()
+    mock_message.content = [MagicMock(type="text", text="ok")]
+    mock_message.usage.input_tokens = 5
+    mock_message.usage.output_tokens = 2
+    mock_message.stop_reason = "end_turn"
+    mock_client.messages.create.return_value = mock_message
+
+    client = AnthropicChatCompletionClient(
+        model="claude-3-haiku-20240307",
+        api_key="test-key",
+        tool_choice="none",
+    )
+    pass_tool = FunctionTool(_pass_function, description="Process input text", name="process_text")
+    messages: List[LLMMessage] = [UserMessage(content="Hello", source="user")]
+
+    with patch.object(client, "_client", mock_client):
+        await client.create(messages=messages, tools=[pass_tool], tool_choice=pass_tool)
+
+    mock_client.messages.create.assert_called_once()
+    assert mock_client.messages.create.call_args.kwargs["tool_choice"] == {
+        "type": "tool",
+        "name": "process_text",
+    }
+
+
+def test_convert_tools_preserves_schema_constraints_and_strict() -> None:
+    """Test convert_tools preserves additionalProperties, $defs, definitions, and top-level strict."""
+    from autogen_ext.models.anthropic._anthropic_client import convert_tools
+
+    tools = [
+        {
+            "name": "with_defs",
+            "description": "Tool with strict true and $defs",
+            "strict": True,
+            "parameters": {
+                "type": "object",
+                "properties": {"item": {"$ref": "#/$defs/Item"}},
+                "required": ["item"],
+                "additionalProperties": False,
+                "$defs": {"Item": {"type": "object", "properties": {"id": {"type": "string"}}}},
+            },
+        },
+        {
+            "name": "with_definitions",
+            "description": "Tool with strict false and definitions",
+            "strict": False,
+            "parameters": {
+                "type": "object",
+                "properties": {"item": {"$ref": "#/definitions/Item"}},
+                "definitions": {"Item": {"type": "object", "properties": {"id": {"type": "integer"}}}},
+            },
+        },
+        {
+            "name": "minimal",
+            "description": "Tool without optional fields",
+            "parameters": {
+                "type": "object",
+                "properties": {"x": {"type": "string"}},
+                "required": ["x"],
+            },
+        },
+    ]
+
+    converted = convert_tools(tools)  # type: ignore[arg-type]
+    assert len(converted) == 3
+
+    first = converted[0]
+    assert first.get("strict") is True
+    assert first["input_schema"]["additionalProperties"] is False
+    assert first["input_schema"]["$defs"] == {
+        "Item": {"type": "object", "properties": {"id": {"type": "string"}}}
+    }
+
+    second = converted[1]
+    assert second.get("strict") is False
+    assert "strict" not in second["input_schema"]
+    assert second["input_schema"]["definitions"] == {
+        "Item": {"type": "object", "properties": {"id": {"type": "integer"}}}
+    }
+
+    third = converted[2]
+    assert "strict" not in third
+    assert "additionalProperties" not in third["input_schema"]
+    assert "$defs" not in third["input_schema"]
+    assert "definitions" not in third["input_schema"]

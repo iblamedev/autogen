@@ -150,11 +150,13 @@ def get_mime_type_from_image(image: Image) -> Literal["image/jpeg", "image/png",
         return "image/jpeg"
 
 
-def convert_tool_choice_anthropic(tool_choice: Tool | Literal["auto", "required", "none"]) -> Any:
+def convert_tool_choice_anthropic(
+    tool_choice: Tool | Literal["auto", "required", "any", "none"] | Mapping[str, Any],
+) -> Any:
     """Convert tool_choice parameter to Anthropic API format.
 
     Args:
-        tool_choice: A single Tool object to force the model to use, "auto" to let the model choose any available tool, "required" to force tool usage, or "none" to disable tool usage.
+        tool_choice: A single Tool object to force the model to use, "auto" to let the model choose any available tool, "required"/"any" to force tool usage, "none" to disable tool usage, or an Anthropic tool_choice dict.
 
     Returns:
         Anthropic API compatible tool_choice value.
@@ -165,14 +167,49 @@ def convert_tool_choice_anthropic(tool_choice: Tool | Literal["auto", "required"
     if tool_choice == "auto":
         return {"type": "auto"}
 
-    if tool_choice == "required":
+    if tool_choice in ("required", "any"):
         return {"type": "any"}  # Anthropic uses "any" for required
 
-    # Must be a Tool object
     if isinstance(tool_choice, Tool):
         return {"type": "tool", "name": tool_choice.schema["name"]}
-    else:
-        raise ValueError(f"tool_choice must be a Tool object, 'auto', 'required', or 'none', got {type(tool_choice)}")
+
+    if isinstance(tool_choice, Mapping):
+        choice_type = tool_choice.get("type")
+        if choice_type == "none":
+            extra = set(tool_choice.keys()) - {"type"}
+            if extra:
+                raise ValueError(f"Unsupported keys for tool_choice type 'none': {sorted(extra)}")
+            return {"type": "none"}
+        if choice_type in ("auto", "any"):
+            extra = set(tool_choice.keys()) - {"type", "disable_parallel_tool_use"}
+            if extra:
+                raise ValueError(f"Unsupported keys for tool_choice type '{choice_type}': {sorted(extra)}")
+            result: Dict[str, Any] = {"type": choice_type}
+            if "disable_parallel_tool_use" in tool_choice:
+                disable_parallel = tool_choice["disable_parallel_tool_use"]
+                if not isinstance(disable_parallel, bool):
+                    raise ValueError("disable_parallel_tool_use must be a bool")
+                result["disable_parallel_tool_use"] = disable_parallel
+            return result
+        if choice_type == "tool":
+            extra = set(tool_choice.keys()) - {"type", "name", "disable_parallel_tool_use"}
+            if extra:
+                raise ValueError(f"Unsupported keys for tool_choice type 'tool': {sorted(extra)}")
+            name = tool_choice.get("name")
+            if not isinstance(name, str) or not name:
+                raise ValueError("tool_choice with type 'tool' requires a non-empty string 'name'")
+            result = {"type": "tool", "name": name}
+            if "disable_parallel_tool_use" in tool_choice:
+                disable_parallel = tool_choice["disable_parallel_tool_use"]
+                if not isinstance(disable_parallel, bool):
+                    raise ValueError("disable_parallel_tool_use must be a bool")
+                result["disable_parallel_tool_use"] = disable_parallel
+            return result
+        raise ValueError(f"Unsupported tool_choice dict type: {choice_type!r}")
+
+    raise ValueError(
+        f"tool_choice must be a Tool object, 'auto', 'required', 'any', 'none', or a valid dict, got {type(tool_choice)}"
+    )
 
 
 @overload
@@ -345,13 +382,24 @@ def convert_tools(tools: Sequence[Tool | ToolSchema]) -> List[ToolParam]:
             else:
                 tool_params["type"] = "object"
 
-        result.append(
-            ToolParam(
-                name=tool_schema["name"],
-                input_schema=tool_params,
-                description=tool_schema.get("description", ""),
-            )
+            # Preserve supported JSON Schema constraints and local references
+            if "additionalProperties" in params:
+                tool_params["additionalProperties"] = params["additionalProperties"]
+            params_mapping: Mapping[str, Any] = params
+            if "$defs" in params_mapping:
+                tool_params["$defs"] = params_mapping["$defs"]
+            if "definitions" in params_mapping:
+                tool_params["definitions"] = params_mapping["definitions"]
+
+        tool_param = ToolParam(
+            name=tool_schema["name"],
+            input_schema=tool_params,
+            description=tool_schema.get("description", ""),
         )
+        if "strict" in tool_schema and tool_schema["strict"] is not None:
+            tool_param["strict"] = tool_schema["strict"]  # type: ignore[typeddict-unknown-key]
+
+        result.append(tool_param)
 
         # Check if the tool has a valid name
         assert_valid_name(tool_schema["name"])
@@ -554,7 +602,7 @@ class BaseAnthropicChatCompletionClient(ChatCompletionClient):
         messages: Sequence[LLMMessage],
         *,
         tools: Sequence[Tool | ToolSchema] = [],
-        tool_choice: Tool | Literal["auto", "required", "none"] = "auto",
+        tool_choice: Optional[Tool | Literal["auto", "required", "none"]] = None,
         json_output: Optional[bool | type[BaseModel]] = None,
         extra_create_args: Mapping[str, Any] = {},
         cancellation_token: Optional[CancellationToken] = None,
@@ -633,8 +681,12 @@ class BaseAnthropicChatCompletionClient(ChatCompletionClient):
             # anthropic requires tools to be present even if there is any tool use
             request_args["tools"] = self._last_used_tools
 
-        # Process tool_choice parameter
-        if isinstance(tool_choice, Tool):
+        # Process tool_choice parameter (per-call overrides constructor config; default is "auto")
+        effective_tool_choice: Any = tool_choice if tool_choice is not None else create_args.get("tool_choice")
+        if effective_tool_choice is None:
+            effective_tool_choice = "auto"
+
+        if isinstance(effective_tool_choice, Tool):
             if len(tools) == 0 and not has_tool_results:
                 raise ValueError("tool_choice specified but no tools provided")
 
@@ -652,14 +704,14 @@ class BaseAnthropicChatCompletionClient(ChatCompletionClient):
                     tool_names_available.append(tool_param["name"])
 
             # tool_choice is a single Tool object
-            tool_name = tool_choice.schema["name"]
+            tool_name = effective_tool_choice.schema["name"]
             if tool_name not in tool_names_available:
                 raise ValueError(f"tool_choice references '{tool_name}' but it's not in the available tools")
 
         # Convert to Anthropic format and add to request_args only if tools are provided
         # According to Anthropic API, tool_choice may only be specified while providing tools
         if len(tools) > 0 or has_tool_results:
-            converted_tool_choice = convert_tool_choice_anthropic(tool_choice)
+            converted_tool_choice = convert_tool_choice_anthropic(effective_tool_choice)
             if converted_tool_choice is not None:
                 request_args["tool_choice"] = converted_tool_choice
 
@@ -767,7 +819,7 @@ class BaseAnthropicChatCompletionClient(ChatCompletionClient):
         messages: Sequence[LLMMessage],
         *,
         tools: Sequence[Tool | ToolSchema] = [],
-        tool_choice: Tool | Literal["auto", "required", "none"] = "auto",
+        tool_choice: Optional[Tool | Literal["auto", "required", "none"]] = None,
         json_output: Optional[bool | type[BaseModel]] = None,
         extra_create_args: Mapping[str, Any] = {},
         cancellation_token: Optional[CancellationToken] = None,
@@ -852,8 +904,12 @@ class BaseAnthropicChatCompletionClient(ChatCompletionClient):
         elif has_tool_results:
             request_args["tools"] = self._last_used_tools
 
-        # Process tool_choice parameter
-        if isinstance(tool_choice, Tool):
+        # Process tool_choice parameter (per-call overrides constructor config; default is "auto")
+        effective_tool_choice: Any = tool_choice if tool_choice is not None else create_args.get("tool_choice")
+        if effective_tool_choice is None:
+            effective_tool_choice = "auto"
+
+        if isinstance(effective_tool_choice, Tool):
             if len(tools) == 0 and not has_tool_results:
                 raise ValueError("tool_choice specified but no tools provided")
 
@@ -871,14 +927,14 @@ class BaseAnthropicChatCompletionClient(ChatCompletionClient):
                     tool_names_available.append(last_used_tool["name"])
 
             # tool_choice is a single Tool object
-            tool_name = tool_choice.schema["name"]
+            tool_name = effective_tool_choice.schema["name"]
             if tool_name not in tool_names_available:
                 raise ValueError(f"tool_choice references '{tool_name}' but it's not in the available tools")
 
         # Convert to Anthropic format and add to request_args only if tools are provided
         # According to Anthropic API, tool_choice may only be specified while providing tools
         if len(tools) > 0 or has_tool_results:
-            converted_tool_choice = convert_tool_choice_anthropic(tool_choice)
+            converted_tool_choice = convert_tool_choice_anthropic(effective_tool_choice)
             if converted_tool_choice is not None:
                 request_args["tool_choice"] = converted_tool_choice
 
